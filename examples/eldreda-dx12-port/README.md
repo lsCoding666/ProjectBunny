@@ -4,7 +4,7 @@
 
 ## 生成并安装
 
-1. 准备原 Mod 的解压目录，确认其中有 `Meshes` 和 `Textures`。
+1. 下载 St. Megumi 发布的 `eldreda_og_high_heels_recolor_v01.zip`，解压后确认目录中有 `Meshes` 和 `Textures`。[原 Mod 页面](https://gamebanana.com/mods/750792) · [v01 原包下载](https://gamebanana.com/dl/1918667)
 2. 在本目录运行以下命令。第二个路径填一个全新的空目录。
 
    ```powershell
@@ -14,9 +14,24 @@
 3. 退出游戏并备份同名文件。将输出目录的 `port.ini`、`PortMeshes` 和 `PortTextures` 放到 `ZenlessZoneZero.exe` 同级目录。
 4. 在该目录下的 Project Bunny `d3dx.ini` 的 `[Include]` 节加入 `include = port.ini`，再以 `-use-d3d12` 启动游戏。
 
-实机验收使用基于 Project Bunny `v1.3.31` 的本地修复构建。验收 DLL 的 SHA-256 为 `8027721F1A0B60F8AE473D643DD3100BF54C05D3615FDEE66DA1FD817D11BED8`。此处记录的是该构建的验证结果。
+原 Mod 采用 CC BY-NC-ND 4.0。作者在发布页列出需询问许可的用途，包括分发修改后的 Mod。此补丁通过原作者提供的下载和本地转换获得素材。[原 Mod 页面](https://gamebanana.com/mods/750792) · [许可证](https://creativecommons.org/licenses/by-nc-nd/4.0/)
 
-转换脚本会逐项核对 `资源校验.tsv` 中的 SHA-256，确认生成的配置、网格和贴图与验收时一致，再写入输出目录。
+转换脚本会在写入前逐项核对 `资源校验.tsv` 中的 SHA-256。已从上面的 v01 下载链接重新取包并跑过转换，生成的 39 个文件与游戏验收目录逐字节一致。
+
+## 构建实机对照用 DLL
+
+整合测试使用了 #18 的基线和测试，以及 #16、#17 的运行时修复。可在新的目录中克隆，并在 Visual Studio x64 开发者终端复现这套源码组合。
+
+```powershell
+git clone --branch test/dx12-hotkey-draw-branch https://github.com/lsCoding666/ProjectBunny.git
+Set-Location ProjectBunny
+git restore --source=origin/fix/dx12-preskin-table-cache -- src/DirectX12/ModRuntime/DX12PreSkinRuntime.cpp
+git restore --source=origin/fix/dx12-static-ia-bindings -- src/DirectX12/ModRuntime/DX12ModRuntimeInternal.h
+cmake -S . -B build/eldreda -G Ninja -DCMAKE_BUILD_TYPE=Release -DDX12_RELEASE_TIMING=ON
+cmake --build build/eldreda --target DirectX12
+```
+
+将 `build/eldreda/src/DirectX12/d3d12.dll` 与上述生成的配置和资源配套使用。该源码组合已启动游戏并成功加载配置。其他机器的构建产物可因工具链而有不同的 SHA-256。[启动对照记录](https://github.com/StarBobis/ProjectBunny/pull/18)
 
 ## 按键与验收
 
