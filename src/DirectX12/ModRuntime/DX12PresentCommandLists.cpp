@@ -92,6 +92,20 @@ bool IsPresentDraw(Bunny::CommandListActionKind kind)
 		Bunny::IsIndirectGraphicsDraw(kind);
 }
 
+std::optional<DX12GraphicsTextureSource> ParsePresentPixelTextureSlotReference(
+	const Bunny::CommandListAction &action, int iniParamsRegister)
+{
+	const auto source = DX12GraphicsTextureSource::Parse(action.value);
+	if (!source || !source->resource.empty() ||
+		source->operation != DX12GraphicsTextureSource::Operation::Reference ||
+		source->target.kind != Bunny::CommandListTargetKind::ShaderResource ||
+		source->target.stage != Bunny::CommandListShaderStage::Pixel ||
+		source->target.slot >= Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount ||
+		source->target.slot == static_cast<UINT>(iniParamsRegister))
+		return std::nullopt;
+	return source;
+}
+
 bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int iniParamsRegister)
 {
 	using Kind = Bunny::CommandListActionKind;
@@ -108,7 +122,8 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::Run:
 		return !action.batchDraws;
 	case Kind::ResourceAssignment:
-		return action.poolReference || action.preparedResourceReference;
+		return action.poolReference || action.preparedResourceReference ||
+			ParsePresentPixelTextureSlotReference(action, iniParamsRegister).has_value();
 	case Kind::SetVertexBuffer:
 		return action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && DX12IsNamedGraphicsBinding(action);
 	case Kind::SetIndexBuffer:
@@ -471,7 +486,22 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			call.indexResource = ResolvePresentBinding(action.resource);
 		} else if (action.kind == Kind::ResourceAssignment) {
 			Bunny::ResourceCopyAdmission admission(program.frameLimits.get(), action.resource);
-			DX12CommandListExecutor::AssignNamedReference(action, inputs.Device(), nullptr, nullptr, generation, &admission, &vm);
+			if (!DX12CommandListExecutor::AssignNamedReference(action, inputs.Device(), nullptr, nullptr, generation, &admission, &vm)) {
+				if (const auto source = DX12GraphicsTextureSource::Parse(action.value);
+					source && source->resource.empty() &&
+					source->operation == DX12GraphicsTextureSource::Operation::Reference &&
+					source->target.kind == Bunny::CommandListTargetKind::ShaderResource &&
+					source->target.stage == Bunny::CommandListShaderStage::Pixel) {
+					const auto found = std::find_if(call.pixelTextures.begin(), call.pixelTextures.end(),
+						[slot = source->target.slot](const auto &item) { return item.first == slot; });
+					std::shared_ptr<const DX12TextureView> view = found != call.pixelTextures.end() ? found->second : nullptr;
+					if ((!view || !view->resource) && source->unlessNull)
+						return;
+					if (view && view->resource && !admission.Enter())
+						return;
+					DX12DrawTextureCaptureUtils::Save(action.resource, view, generation);
+				}
+			}
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			std::wstring argumentBuffer;
