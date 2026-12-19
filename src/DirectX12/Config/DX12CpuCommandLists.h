@@ -478,17 +478,27 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 			body.branchLocals.SaveOpen(body.vm);
 		return false;
 	};
+	auto bindPrepare = [&]() {
+		if constexpr (requires { prepare.Bind(commands, post); })
+			return prepare.Bind(commands, post);
+		else
+			return [&](MigotoCommandVmUtils::State &vm, size_t &index, const CommandListAction &action) {
+				return prepare(commands, post, vm, index, action);
+			};
+	};
+	auto runPrepared = bindPrepare();
 	for (size_t index = 0; index < actions.size(); ++index) {
 		const auto &action = actions[index];
 		if (body.branchLocals.HandleAction(body.vm, action, post))
 			continue;
-		if (prepare(commands, post, body.vm, index, action))
-			continue;
 		if (action.kind == CommandListActionKind::ControlFlow) {
-			body.vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
+			if (!runPrepared(body.vm, index, action))
+				body.vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
 			continue;
 		}
 		if (!body.vm.Active())
+			continue;
+		if (runPrepared(body.vm, index, action))
 			continue;
 		if (action.kind == CommandListActionKind::HandlingAbort)
 			return abortPhase();
