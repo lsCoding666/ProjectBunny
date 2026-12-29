@@ -7785,7 +7785,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 #include "gpu_index_gate.inc"
 #include "indexed_selector.inc"
 
-void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
+void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false,
+	const char *rebind = nullptr, bool largeHeap = false)
 {
 	ComPtr<ID3D12Device> wrappedDevice = device;
 	void *pointer = wrappedDevice.Detach();
@@ -7950,7 +7951,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		targetDsv.ptr + device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)};
 	device->CreateDepthStencilView(depth.Get(), nullptr, targetDsv);
 	device->CreateDepthStencilView(redirectedDepth.Get(), nullptr, redirectedDsv);
-	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, range.NumDescriptors,
+	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, largeHeap ? 1000000u : range.NumDescriptors,
 		D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 	ComPtr<ID3D12DescriptorHeap> visible;
 	Check(wrappedDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&visible)));
@@ -8048,10 +8049,15 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 	DX12RuntimeState::IncrementPresentCount(0);
 	Require(DX12ModPrepareOrderedDrawBatch(native, replacement, firstIndexed, secondIndexed, promotedBatch) &&
 		DX12ModPrepareOrderedDrawBatch(native, replacement, firstIndexed, secondIndexed, reusedBatch) &&
-		promotedBatch.heap == reusedBatch.heap &&
+		promotedBatch.tables[0].size() == 1 && promotedBatch.tables[1].size() == 1 &&
+		reusedBatch.tables[0].size() == 1 && reusedBatch.tables[1].size() == 1,
+		"prepare both versions of the ordered SRV pair");
+	const bool pairReused = promotedBatch.heap == reusedBatch.heap &&
 		promotedBatch.tables[0][0].ptr == reusedBatch.tables[0][0].ptr &&
-		promotedBatch.tables[1][0].ptr == reusedBatch.tables[1][0].ptr,
-		"an unchanged pair reuses both table versions without copying descriptors");
+		promotedBatch.tables[1][0].ptr == reusedBatch.tables[1][0].ptr;
+	// The million-entry source heap need not admit cross-batch promotion.
+	if (!largeHeap)
+		Require(pairReused, "an unchanged pair reuses both table versions without copying descriptors");
 	DX12IaReplacementExecutorCallbacks callbacks{};
 	callbacks.drawInstanced = [](ID3D12GraphicsCommandList *list, UINT count, UINT instances, UINT start, UINT first) {
 		const D3D12_VIEWPORT viewport{static_cast<float>(start / 3),0,1,1,0,1};
@@ -8186,7 +8192,35 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 			cyclicDraws.draws.size() == 6 &&
 			cyclicDraws.draws[0].orderedSrvPatches && !cyclicDraws.draws[0].orderedSrvPatches->empty(),
 			"record 6 cyclic caller-scope draws with per-draw SRV patches");
-		DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(cyclicDraws, {}, &original, true);
+		const bool split = rebind && !strcmp(rebind, "FLUSH6");
+		const char *order = rebind && !split ? rebind : "ABCABC";
+		if (strcmp(order, "ABCABC")) {
+			// Vary only material identity. Preserve the six draws and their viewport order.
+			auto &draws = cyclicDraws.draws;
+			const auto patches = std::array{draws[0].orderedSrvPatches, draws[1].orderedSrvPatches,
+				draws[2].orderedSrvPatches};
+			for (size_t i = 0; i < draws.size(); ++i)
+				draws[i].orderedSrvPatches = patches[order[i] - 'A'];
+		}
+		if (rebind)
+			DX12DrawSrvReplacementUtils::AuditCounts() = {};
+		if (split) {
+			for (const auto &draw : cyclicDraws.draws) {
+				DX12ModIaReplacement single;
+				single.draws.push_back(draw);
+				DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(single, {}, &original, true);
+				DX12ModFlushDrawSrvReplacement(native);
+			}
+		} else {
+			DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(cyclicDraws, {}, &original, true);
+		}
+		if (rebind) {
+			const auto &counts = DX12DrawSrvReplacementUtils::AuditCounts();
+			printf("ordered-srv sequence=%s heap=%u pair_reused=%d same=%u recent=%u persistent=%u "
+				"fresh=%u heaps=%u tables=%u mirror=%u patch=%u\n",
+				rebind, visible->GetDesc().NumDescriptors, int(pairReused), counts.same, counts.recent,
+				counts.persistent, counts.fresh, counts.heapBinds, counts.tableBinds, counts.mirrored, counts.patched);
+		}
 		DX12ModFlushDrawSrvReplacement(native);
 		const D3D12_VIEWPORT unpatchedVp{6.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
 		native->RSSetViewports(1, &unpatchedVp);
@@ -8205,15 +8239,10 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		D3D12_RANGE cycRead{0, 64};
 		Check(readback->Map(0, &cycRead, &cycMapped));
 		const auto *cycColors = static_cast<const uint32_t *>(cycMapped);
-		const bool cycOk =
-			cycColors[0] == 0xff118822u &&
-			cycColors[1] == 0xff3344ccu &&
-			cycColors[2] == 0xffdd7711u &&
-			cycColors[3] == 0xff118822u &&
-			cycColors[4] == 0xff3344ccu &&
-			cycColors[5] == 0xffdd7711u &&
-			cycColors[6] == 0xff0000ffu &&
-			cycColors[7] == 0xffff0000u;
+		constexpr uint32_t colors[] = { 0xff118822u, 0xff3344ccu, 0xffdd7711u };
+		bool cycOk = cycColors[6] == 0xff0000ffu && cycColors[7] == 0xffff0000u;
+		for (size_t i = 0; i < 6; ++i)
+			cycOk = cycOk && cycColors[i] == colors[order[i] - 'A'];
 		if (!cycOk) {
 			fprintf(stderr, "Cyclic ring SRV reuse pixels: %08x %08x %08x %08x %08x %08x %08x %08x\n",
 				cycColors[0], cycColors[1], cycColors[2], cycColors[3],
@@ -16790,6 +16819,14 @@ int main(int argc, char **argv)
 		Check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
 		ComPtr<IDXGIAdapter1> adapter;
 		const bool textureCopies = argc >= 2 && !strcmp(argv[1], "--named-texture-copies");
+		const bool rebind = argc >= 2 && !strcmp(argv[1], "--ordered-srv-rebind");
+		if (rebind) {
+			Require((argc == 4 || (argc == 5 && !strcmp(argv[4], "--hardware"))) &&
+				(!strcmp(argv[2], "AAAAAA") || !strcmp(argv[2], "AABBCC") ||
+				 !strcmp(argv[2], "ABCABC") || !strcmp(argv[2], "FLUSH6")) &&
+				(!strcmp(argv[3], "small") || !strcmp(argv[3], "large")),
+				"--ordered-srv-rebind AAAAAA|AABBCC|ABCABC|FLUSH6 small|large [--hardware]");
+		}
 		const bool hardwareSkin = argc == 3 && !strcmp(argv[1], "--recorded-skin-fixture-hardware");
 		const bool hardwareGpuPalette = argc == 2 && !strcmp(argv[1], "--gpu-native-palette-uploads-hardware");
 		const bool hardwareTypedIb = argc == 2 && !strcmp(argv[1], "--gpu-index-gate-typed-hardware");
@@ -16803,7 +16840,7 @@ int main(int argc, char **argv)
 					break;
 			}
 			printf("Texture copy adapter: %ls\n", desc.Description);
-		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareIndexPages || hardwareDescriptors || barrierProfile) {
+		} else if ((rebind && argc == 5) || hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareIndexPages || hardwareDescriptors || barrierProfile) {
 			ComPtr<IDXGIFactory6> adapterFactory;
 			Check(factory.As(&adapterFactory));
 			Check(adapterFactory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
@@ -17037,6 +17074,11 @@ int main(int argc, char **argv)
 				throw;
 			}
 			puts("PASS DX12 WARP bound SRV formats");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (rebind) {
+			TestOrderedGraphicsSrv(device.Get(), false, argv[2], !strcmp(argv[3], "large"));
+			puts("PASS DX12 ordered SRV rebind audit");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--ordered-graphics-srv")) {

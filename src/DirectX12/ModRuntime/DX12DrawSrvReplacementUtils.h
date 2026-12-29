@@ -1736,6 +1736,22 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		}
 	}
 
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	// Per recording thread. Count ApplyPending only, excluding restoration.
+	struct ApplyCounts {
+		unsigned same, recent, persistent, fresh;
+		unsigned heapBinds, tableBinds, mirrored, patched;
+	};
+	static ApplyCounts &AuditCounts()
+	{
+		static thread_local ApplyCounts counts{};
+		return counts;
+	}
+#define DX12_SRV_AUDIT_ADD(field, count) (AuditCounts().field += (count))
+#else
+#define DX12_SRV_AUDIT_ADD(field, count) ((void)0)
+#endif
+
 	static bool ApplyPending(
 		ID3D12Device *device,
 		ID3D12GraphicsCommandList *commandList,
@@ -1961,6 +1977,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 				0,
 				static_cast<LONG64>(totalDescriptors),
 				DX12_DIAG_ELAPSED_US(applyBegin));
+			DX12_SRV_AUDIT_ADD(same, 1);
 			return true;
 		}
 
@@ -2049,6 +2066,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 							phys.reloadGeneration == reloadGeneration;
 						if (needSetHeaps) {
 							ID3D12DescriptorHeap *heaps[2] = { rpPatchHeap, originalSamplerHeap };
+							DX12_SRV_AUDIT_ADD(heapBinds, 1);
 							commandList->SetDescriptorHeaps(originalSamplerHeap ? 2 : 1, heaps);
 						}
 						if (!physMatches) {
@@ -2087,6 +2105,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 								}
 							}
 							if (!skipBind) {
+								DX12_SRV_AUDIT_ADD(tableBinds, 1);
 								if (table.compute)
 									commandList->SetComputeRootDescriptorTable(root, tableGpu);
 								else
@@ -2100,6 +2119,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 						applyState->applied = true;
 						applyState->borrowedPendingMirror = false;
 						releaseFallbackPending();
+						DX12_SRV_AUDIT_ADD(recent, 1);
 						return true;
 					}
 				}
@@ -2150,6 +2170,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 				phys.reloadGeneration == reloadGeneration;
 			if (needSetHeaps) {
 				ID3D12DescriptorHeap *heaps[2] = { cachedHeap, originalSamplerHeap };
+				DX12_SRV_AUDIT_ADD(heapBinds, 1);
 				commandList->SetDescriptorHeaps(originalSamplerHeap ? 2 : 1, heaps);
 			}
 			if (!physMatches) {
@@ -2188,6 +2209,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 					}
 				}
 				if (!skipBind) {
+					DX12_SRV_AUDIT_ADD(tableBinds, 1);
 					if (table.compute)
 						commandList->SetComputeRootDescriptorTable(root, tableGpu);
 					else
@@ -2209,6 +2231,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 				static_cast<LONG64>(totalDescriptors),
 				DX12_DIAG_ELAPSED_US(applyBegin));
 			releaseFallbackPending();
+			DX12_SRV_AUDIT_ADD(persistent, 1);
 			return true;
 		}
 		D3D12_CPU_DESCRIPTOR_HANDLE tempCpuBase = {};
@@ -2404,6 +2427,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 					table.rootParameterIndex, table.count);
 				return failWithPendingRestore();
 			}
+			DX12_SRV_AUDIT_ADD(mirrored, table.count);
 		}
 		static thread_local std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> tlsCopyDestStarts;
 		static thread_local std::vector<UINT> tlsCopyDestSizes;
@@ -2437,6 +2461,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		// Flush after the mirror batch so patched slots still overwrite the
 		// mirrored originals, exactly like the sequential calls did.
 		if (!copyDestStarts.empty()) {
+			DX12_SRV_AUDIT_ADD(patched, static_cast<UINT>(copyDestStarts.size()));
 			device->CopyDescriptors(
 				static_cast<UINT>(copyDestStarts.size()), copyDestStarts.data(),
 				copyDestSizes.data(),
@@ -2478,6 +2503,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 			phys.reloadGeneration == reloadGeneration;
 		if (needSetHeaps) {
 			ID3D12DescriptorHeap *heaps[2] = { tempHeap, originalSamplerHeap };
+			DX12_SRV_AUDIT_ADD(heapBinds, 1);
 			commandList->SetDescriptorHeaps(originalSamplerHeap ? 2 : 1, heaps);
 		}
 		if (!physMatches) {
@@ -2595,6 +2621,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 				}
 			}
 			if (!skipBind) {
+				DX12_SRV_AUDIT_ADD(tableBinds, 1);
 				if (table.compute)
 					commandList->SetComputeRootDescriptorTable(root, tableGpu);
 				else
@@ -2641,6 +2668,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 			StoreDrawSrvMirrorCache(reloadGeneration, planFingerprint, tempHeap, tlsCachedTables);
 		}
 		releaseFallbackPending();
+		DX12_SRV_AUDIT_ADD(fresh, 1);
 		return true;
 	}
 
@@ -2680,6 +2708,8 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 			executeOriginalDraw,
 			runtimeState);
 	}
+
+#undef DX12_SRV_AUDIT_ADD
 
 	static void Restore(
 		ID3D12GraphicsCommandList *commandList,

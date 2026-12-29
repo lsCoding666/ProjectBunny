@@ -587,6 +587,30 @@ ctest --test-dir build/dx12-audit -R "^dx12_" --output-on-failure
 
 > 仓库脚本不提供“一键运行全部 CTest”的入口；`build/x64/release` 来自 `CMakePresets.json`，仓库内部历史文档（如 [`DX11-Upstream-Sync.md`](DX11-Upstream-Sync.md)）使用的是 `build/dx11-upstream-en` 等隔离目录。DLL 级宿主测试另有入口，见 7.5。
 
+#### DX12 有序材质重绑诊断（可选）
+
+用上面构建的审计程序单独运行。默认使用 WARP，末尾加 `--hardware` 可在硬件设备上检查。每次启动只测一个组合，避免继承另一组的缓存状态。
+
+```powershell
+$audit = ".\build\dx12-audit\src\DirectX12\audit\dx12_runtime_audit.exe"
+foreach ($heap in 'small', 'large') {
+    foreach ($seq in 'AAAAAA', 'AABBCC', 'ABCABC', 'FLUSH6') {
+        & $audit --ordered-srv-rebind $seq $heap
+        if ($LASTEXITCODE) { throw "SRV audit failed ($seq, $heap)" }
+    }
+}
+```
+
+A、B、C 是三张不同的测试贴图。前面三组分别连续、分组、交替绑定，每组六次绘制。`FLUSH6` 保持 ABCABC 的顺序，每次绘制后显式恢复。`large` 只把来源堆容量改为 100 万个描述符，每张表仍使用一个槽。程序检查六个像素的贴图顺序、原始绘制恢复和背景色。
+
+输出的 `pair_reused` 只表示前置双绘制检查复用了地址。其他计数只覆盖六次绘制中当前线程的 `ApplyPending`，不含恢复。它们不代表耗时或游戏帧率。
+
+| 字段 | 含义 |
+|---|---|
+| `same`、`recent`、`persistent`、`fresh` | 当前状态复用、近期计划命中、持久缓存命中、新建镜像的成功次数。提前跳过的绘制不一定进入这些分支 |
+| `heaps`、`tables` | 设置描述符堆、绑定根描述符表的实际调用次数。命中后仍可能需要重绑 |
+| `mirror`、`patch` | 镜像复制的描述符数量、写入的替换槽数量 |
+
 ### 7.5 模拟环境（DLL 级宿主测试）
 
 [`模拟环境/`](../模拟环境/) 是 DX11 的**真实 DLL 宿主**测试环境：它编译出独立的宿主可执行文件，把候选 `d3d11.dll` 真正加载进另一个进程再观察行为，而不是在同进程里调用内部函数。
